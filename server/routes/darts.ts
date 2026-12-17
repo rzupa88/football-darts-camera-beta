@@ -48,6 +48,19 @@ app.post("/api/games/:id/action", async (req, res) => {
       const currentDrive = await storage.getCurrentDrive(game.id);
       const events = await storage.getEvents(game.id);
 
+      if (hit.source === "camera") {
+        const last = events.at(-1);
+        const bonusPending = (last?.data as { bonusDartEarned?: boolean } | undefined)?.bonusDartEarned === true;
+        if (action !== "dart" || !currentDrive || game.status !== "active" ||
+            req.body.cameraDriveId !== currentDrive.id ||
+            req.body.cameraDartCount !== currentDrive.dartCount ||
+            currentDrive.dartCount >= 4 || bonusPending ||
+            last?.type === "touchdown" || last?.type === "conversion_choice" ||
+            hit.multiplier === "miss") {
+          return res.status(409).json({ error: "Camera dart no longer matches a standard offensive drive." });
+        }
+      }
+
       const playerId = game.possession === 1 ? game.player1Id : game.player2Id;
 
       // Choke point: conversion attempts are now handled here (camera-ready)

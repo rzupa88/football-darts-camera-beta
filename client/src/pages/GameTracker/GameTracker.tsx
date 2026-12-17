@@ -1,4 +1,5 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
+import { apiRequest } from "@/lib/queryClient";
 import { useParams, Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,11 +13,12 @@ import ResultPopup, { type PopupType } from "@/components/ResultPopup";
 import MatchupOdds from "@/components/MatchupOdds";
 import { cn } from "@/lib/utils";
 
+import { useCameraScoring } from "./hooks/useCameraScoring";
 import { useGameState } from "./hooks/useGameState";
 import { useGameActions, type PopupState } from "./hooks/useGameActions";
 import { useOtCoinFlip } from "./hooks/useOtCoinFlip";
 
-import type { ActionMode, DartMultiplier, DartSegment } from "./utils/types";
+import type { ActionMode, DartMultiplier, DartSegment, GameStateResponse } from "./utils/types";
 import { formatDartSelection, formatFieldPosition } from "./utils/format";
 import { getModeInstruction, getModeTitle } from "./utils/modes";
 import { ActionButtons } from "./components/ActionButtons";
@@ -31,7 +33,8 @@ export default function GameTracker() {
   const [selectedMultiplier, setSelectedMultiplier] = useState<DartMultiplier | null>(null);
 
   const [popup, setPopup] = useState<PopupState>({ type: null, player: null, message: "" });
-  const [cameraMode, setCameraMode] = useState(false);
+  const [armed, setArmed] = useState<{ gameId: string; driveId: string } | null>(null);
+  const cameraMode = armed !== null && armed.gameId === id;
 
   const showPopup = useCallback((type: PopupType, player: any, message: string) => {
     setPopup({ type, player, message });
@@ -58,6 +61,40 @@ export default function GameTracker() {
     setActionMode,
   });
 
+  const canArmCamera = Boolean(id && gameState?.game.status === "active" &&
+    gameState.currentDrive && gameState.availableActions.canThrowDart &&
+    !gameState.awaitingConversion && !gameState.awaitingConversionAttempt &&
+    !gameState.awaitingBonusDart && (!actionMode || actionMode === "offense"));
+
+  useEffect(() => {
+    if (armed && gameState && (!canArmCamera || armed.driveId !== gameState.currentDrive?.id)) setArmed(null);
+  }, [armed, canArmCamera, gameState]);
+
+  const camera = useCameraScoring({
+    enabled: cameraMode,
+    key: id ?? "",
+    disable: () => setArmed(null),
+    record: async (hit, signal) => {
+      if (!armed || !id || armed.gameId !== id || signal.aborted) return;
+      const reply = await apiRequest("GET", `/api/games/${id}/state`);
+      const fresh: GameStateResponse = await reply.json();
+      if (signal.aborted) return;
+      if (fresh.game.status !== "active" || fresh.currentDrive?.id !== armed.driveId ||
+          !fresh.availableActions.canThrowDart || fresh.awaitingBonusDart ||
+          fresh.awaitingConversion || fresh.awaitingConversionAttempt) {
+        throw new Error("The offensive drive ended. Re-enable camera scoring on the next drive.");
+      }
+      try {
+        await actions.throwDartMutation.mutateAsync({
+          ...hit, action: "dart", source: "camera", timestamp: Date.now(),
+          cameraDriveId: armed.driveId, cameraDartCount: fresh.currentDrive.dartCount,
+        });
+      } catch {
+        throw new Error("Score not confirmed. Check the play-by-play before re-enabling camera scoring.");
+      }
+    },
+  });
+
   const ot = useOtCoinFlip({
     id,
     onComplete: actions.invalidateGameState,
@@ -65,6 +102,7 @@ export default function GameTracker() {
   });
 
   const handleDartboardSelect = (segment: DartSegment, multiplier: DartMultiplier) => {
+    setArmed(null);
     setSelectedSegment(segment);
     setSelectedMultiplier(multiplier);
   };
@@ -173,7 +211,7 @@ export default function GameTracker() {
 
   const effectiveMode = getEffectiveActionMode();
   const canSubmit = selectedSegment !== null && selectedMultiplier !== null && effectiveMode !== null;
-  const isPending = actions.throwDartMutation.isPending || actions.bonusDartMutation.isPending;
+  const isPending = actions.throwDartMutation.isPending || actions.bonusDartMutation.isPending || camera.posting;
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-4">
@@ -192,17 +230,24 @@ export default function GameTracker() {
         <Button
           variant={cameraMode ? "default" : "outline"}
           size="sm"
-          onClick={() => setCameraMode((v) => !v)}
+          onClick={() => {
+            if (cameraMode) setArmed(null);
+            else if (id && currentDrive && canArmCamera) {
+              resetSelection();
+              setArmed({ gameId: id, driveId: currentDrive.id });
+            }
+          }}
+          aria-pressed={cameraMode}
+          disabled={camera.posting || (!cameraMode && !canArmCamera)}
           className="gap-2"
           data-testid="button-camera-mode"
         >
-          {cameraMode ? "Camera Mode: ON" : "Camera Mode: OFF"}
+          {cameraMode ? "Camera scoring: ON" : "Camera scoring: OFF"}
         </Button>
       </div>
 
-      <div className="text-xs opacity-60 mb-2" data-testid="debug-polling">
-        status: {game.status} | camera: {cameraMode ? "ON" : "OFF"} | events: {events.length}
-      </div>
+      {(cameraMode ? camera.message : camera.pausedReason) &&
+        <p className="text-xs text-muted-foreground mb-2" role="status">{cameraMode ? camera.message : camera.pausedReason}</p>}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Left Panel */}
@@ -239,7 +284,10 @@ export default function GameTracker() {
                       </Button>
                       <Button
                         size="sm"
-                        onClick={() => effectiveMode && actions.handleSubmit(effectiveMode, selectedSegment, selectedMultiplier)}
+                        onClick={() => {
+                          setArmed(null);
+                          if (effectiveMode) actions.handleSubmit(effectiveMode, selectedSegment, selectedMultiplier);
+                        }}
                         disabled={!canSubmit || isPending}
                         className="gap-1"
                         data-testid="button-submit-dart"
@@ -251,7 +299,7 @@ export default function GameTracker() {
                   </div>
                 ) : effectiveMode ? (
                   <div className="p-3 bg-muted/50 rounded-md text-center">
-                    <p className="text-sm text-muted-foreground">Tap where your dart landed</p>
+                    <p className="text-sm text-muted-foreground">{cameraMode ? "Throw a dart, or tap the board to switch to manual scoring" : "Tap where your dart landed"}</p>
                   </div>
                 ) : isAwaitingOTCoinFlip ? (
                   <div className="p-3 bg-muted/50 rounded-md text-center">
@@ -452,7 +500,7 @@ export default function GameTracker() {
                 <ActionButtons
                   availableActions={availableActions}
                   currentMode={actionMode}
-                  onSelectMode={setActionMode}
+                  onSelectMode={(mode) => { setArmed(null); setActionMode(mode); }}
                 />
               ) : null}
             </>
@@ -467,8 +515,8 @@ export default function GameTracker() {
           variant="outline"
           size="icon"
           className="fixed bottom-4 right-4 h-12 w-12 rounded-full shadow-lg z-50"
-          onClick={() => actions.undoMutation.mutate()}
-          disabled={actions.undoMutation.isPending}
+          onClick={() => { setArmed(null); actions.undoMutation.mutate(); }}
+          disabled={actions.undoMutation.isPending || camera.posting}
           data-testid="button-undo"
         >
           <Undo2 className="h-5 w-5" />
