@@ -41,7 +41,16 @@ export function useGameActions({
   }, [id, gameStateKey]);
 
   const throwDartMutation = useMutation({
-    mutationFn: async (data: { segment: number; multiplier: string; action: string }) => {
+    retry: false,
+    mutationFn: async (data: {
+      segment: number;
+      multiplier: string;
+      action: string;
+      source?: "camera";
+      timestamp?: number;
+      cameraDriveId?: string;
+      cameraDartCount?: number;
+    }) => {
       const res = await apiRequest("POST", `/api/games/${id}/action`, data);
       return res.json() as Promise<{
         touchdown?: boolean;
